@@ -11,11 +11,18 @@ mod ring_buffer;
 pub use self::packet_buffer::{PacketBuffer, PacketMetadata};
 pub use self::ring_buffer::RingBuffer;
 
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
 /// A trait for setting a value to a known state.
 ///
-/// In-place analog of Default.
+/// In-place analog of Default. Its value-level reset semantics are not yet modeled.
 pub trait Resettable {
     fn reset(&mut self);
+}
 }
 
 /// Error returned when enqueuing into a full buffer.

@@ -1,13 +1,25 @@
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 // Some of the functions in ring buffer is marked as #[must_use]. It notes that
 // these functions may have side effects, and it's implemented by [RFC 1940].
 // [RFC 1940]: https://github.com/rust-lang/rust/issues/43302
 
-use core::cmp;
 use managed::ManagedSlice;
 
 use crate::storage::Resettable;
 
 use super::{Empty, Full};
+
+verus! {
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+pub struct ExFull(Full);
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+pub struct ExEmpty(Empty);
 
 /// A ring buffer.
 ///
@@ -30,13 +42,78 @@ pub struct RingBuffer<'a, T: 'a> {
     length: usize,
 }
 
+#[cfg(verus_keep_ghost)]
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    pub closed spec fn storage_view(&self) -> Seq<T> { self.storage@ }
+    pub closed spec fn head_spec(&self) -> int { self.read_at as int }
+    pub closed spec fn enqueue_count(&self, size: int) -> int {
+        let cap = self.storage@.len() as int;
+        let free = cap - self.length;
+        let start = if self.length == 0 { 0 }
+            else if self.read_at + self.length < cap { self.read_at + self.length }
+            else { self.read_at + self.length - cap };
+        let contiguous = if free < cap - start { free } else { cap - start };
+        if size < contiguous { size } else { contiguous }
+    }
+    pub closed spec fn dequeue_count(&self, size: int) -> int {
+        let cap = self.storage@.len() as int;
+        let contiguous = if self.length < cap - self.read_at { self.length as int } else { cap - self.read_at };
+        if size < contiguous { size } else { contiguous }
+    }
+    pub closed spec fn window_spec(&self) -> int { self.storage@.len() - self.length }
+    pub closed spec fn whole_view(&self) -> Seq<T> {
+        Seq::new(self.storage@.len(), |i: int| self.storage@[
+            if self.read_at + i < self.storage@.len() { self.read_at + i }
+            else { self.read_at + i - self.storage@.len() }])
+    }
+    pub closed spec fn allocated_count(&self, offset: int, size: int) -> int {
+        if offset > self.length { 0 } else {
+            let available = self.length - offset;
+            let until_end = self.storage@.len() - self.physical_index(offset);
+            let contiguous = if available < until_end { available } else { until_end };
+            if size < contiguous { size } else { contiguous }
+        }
+    }
+    pub closed spec fn unallocated_count(&self, offset: int, size: int) -> int {
+        if offset > self.window_spec() { 0 } else {
+            let available = self.window_spec() - offset;
+            let until_end = self.storage@.len() - self.physical_index(self.length + offset);
+            let contiguous = if available < until_end { available } else { until_end };
+            if size < contiguous { size } else { contiguous }
+        }
+    }
+    pub closed spec fn valid(&self) -> bool {
+        self.length <= self.storage@.len() &&
+        (if self.storage@.len() == 0 { self.read_at == 0 } else { self.read_at < self.storage@.len() })
+    }
+    pub closed spec fn view(&self) -> Seq<T> {
+        Seq::new(self.length as nat, |i: int| self.storage@[if self.read_at + i < self.storage@.len() { self.read_at + i } else { self.read_at + i - self.storage@.len() }])
+    }
+    pub closed spec fn physical_index(&self, idx: int) -> int {
+        if self.storage@.len() == 0 { 0 }
+        else {
+            let offset = if 0 <= idx < self.storage@.len() { idx }
+                else if idx == self.storage@.len() { 0 }
+                else { idx % (self.storage@.len() as int) };
+            let until_end = self.storage@.len() - self.read_at;
+            if offset < until_end { self.read_at + offset } else { offset - until_end }
+        }
+    }
+}
+
 impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Create a ring buffer with the given storage.
     ///
     /// During creation, every element in `storage` is reset.
-    pub fn new<S>(storage: S) -> RingBuffer<'a, T>
+    pub fn new<S>(storage: S) -> (result: RingBuffer<'a, T>)
     where
         S: Into<ManagedSlice<'a, T>>,
+        ensures
+            result.valid(),
+            result.view() == Seq::<T>::empty(),
+            result.head_spec() == 0,
+            exists|converted: ManagedSlice<'a, T>|
+                call_ensures(S::into, (storage,), converted) && result.storage_view() == #[trigger] converted@,
     {
         RingBuffer {
             storage: storage.into(),
@@ -46,59 +123,93 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 
     /// Clear the ring buffer.
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+        requires old(self).valid(),
+        ensures final(self).valid(), final(self).view() == Seq::<T>::empty(),
+            final(self).storage_view() == old(self).storage_view(),
+    {
         self.read_at = 0;
         self.length = 0;
     }
 
     /// Return the maximum number of elements in the ring buffer.
-    pub fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> (result: usize)
+        requires self.valid(),
+        ensures result == (self.storage_view().len()),
+    {
         self.storage.len()
     }
 
-    /// Clear the ring buffer, and reset every element.
-    pub fn reset(&mut self)
-    where
-        T: Resettable,
-    {
-        self.clear();
-        for elem in self.storage.iter_mut() {
-            elem.reset();
-        }
-    }
-
     /// Return the current number of elements in the ring buffer.
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> (result: usize)
+        requires self.valid(),
+        ensures result == (self.view().len()),
+    {
         self.length
     }
 
     /// Return the number of elements that can be added to the ring buffer.
-    pub fn window(&self) -> usize {
+    pub fn window(&self) -> (result: usize)
+        requires self.valid(),
+        ensures result == (self.storage_view().len() - self.view().len()),
+    {
         self.capacity() - self.len()
     }
 
     /// Return the largest number of elements that can be added to the buffer
     /// without wrapping around (i.e. in a single `enqueue_many` call).
-    pub fn contiguous_window(&self) -> usize {
-        cmp::min(self.window(), self.capacity() - self.get_idx(self.length))
+    pub fn contiguous_window(&self) -> (result: usize)
+        requires self.valid(),
+        ensures result <= self.storage_view().len() - self.view().len(),
+            result == self.enqueue_count(usize::MAX as int) || self.view().len() == 0,
+            result == if self.window_spec() < self.storage_view().len() - self.physical_index(self.view().len() as int) {
+                self.window_spec()
+            } else { self.storage_view().len() - self.physical_index(self.view().len() as int) },
+    {
+        { let a = self.window(); let b = self.capacity() - self.get_idx(self.length); if a < b { a } else { b } }
     }
 
     /// Query whether the buffer is empty.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> (result: bool)
+        requires self.valid(),
+        ensures result == (self.view().len() == 0),
+    {
         self.len() == 0
     }
 
     /// Query whether the buffer is full.
-    pub fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> (result: bool)
+        requires self.valid(),
+        ensures result == (self.view().len() == self.storage_view().len()),
+    {
         self.window() == 0
     }
 
     /// Shorthand for `(self.read + idx) % self.capacity()` with an
     /// additional check to ensure that the capacity is not zero.
-    fn get_idx(&self, idx: usize) -> usize {
+    fn get_idx(&self, idx: usize) -> (result: usize)
+        requires self.valid(),
+        ensures result == self.physical_index(idx as int),
+            self.storage_view().len() == 0 ==> result == 0,
+            self.storage_view().len() > 0 ==> result < self.storage_view().len(),
+            self.storage_view().len() > 0 && idx <= self.storage_view().len() ==>
+                result == if self.read_at + idx < self.storage_view().len() {
+                    self.read_at + idx
+                } else { self.read_at + idx - self.storage_view().len() },
+    {
         let len = self.capacity();
+        proof {
+            if len > 0 && idx < len {
+                vstd::arithmetic::div_mod::lemma_small_mod(idx as nat, len as nat);
+            }
+            if len > 0 { vstd::arithmetic::div_mod::lemma_mod_self_0(len as int); }
+        }
         if len > 0 {
-            (self.read_at + idx) % len
+            {
+                let offset = idx % len;
+                let until_end = len - self.read_at;
+                if offset < until_end { self.read_at + offset } else { offset - until_end }
+            }
         } else {
             0
         }
@@ -106,24 +217,334 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Shorthand for `(self.read + idx) % self.capacity()` with no
     /// additional checks to ensure the capacity is not zero.
-    fn get_idx_unchecked(&self, idx: usize) -> usize {
-        (self.read_at + idx) % self.capacity()
+    fn get_idx_unchecked(&self, idx: usize) -> (result: usize)
+        requires self.valid(), self.storage_view().len() > 0,
+        ensures result == self.physical_index(idx as int), result < self.storage_view().len(),
+    {
+        self.get_idx(idx)
     }
 }
 
-/// This is the "discrete" ring buffer interface: it operates with single elements,
-/// and boundary conditions (empty/full) are errors.
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    /// Return the largest contiguous slice of allocated buffer elements starting
+    /// at the given offset past the first allocated element, and up to the given size.
+    #[must_use]
+    pub fn get_allocated(&self, offset: usize, mut size: usize) -> (result: &[T])
+        requires self.valid(),
+        ensures result@.len() == self.allocated_count(offset as int, size as int),
+            result@.len() <= size,
+            offset > self.view().len() ==> result@.len() == 0,
+            offset <= self.view().len() ==> result@.len() <= self.view().len() - offset,
+            forall|i: int| 0 <= i < result@.len() ==> result@[i] == self.view()[offset + i],
+    {
+        let start_at = self.get_idx(offset);
+        // We can't read past the end of the allocated data.
+        if offset > self.length {
+            return &[];
+        }
+        // We can't read more than we have allocated.
+        let clamped_length = self.length - offset;
+        if size > clamped_length {
+            size = clamped_length
+        }
+        // We can't contiguously dequeue past the end of the storage.
+        let until_end = self.capacity() - start_at;
+        if size > until_end {
+            size = until_end
+        }
+
+        proof {
+            assert forall|i: int| 0 <= i < size implies
+                self.storage@[start_at + i] == #[trigger] self.view()[offset + i] by {}
+        }
+        &self.storage[start_at..start_at + size]
+    }
+
+    /// Enqueue the given number of unallocated buffer elements.
+    ///
+    /// # Panics
+    /// Panics if the number of elements given exceeds the number of unallocated elements.
+    pub fn enqueue_unallocated(&mut self, count: usize)
+        requires old(self).valid(), count <= old(self).storage_view().len() - old(self).view().len(),
+        ensures final(self).valid(), final(self).storage_view() == old(self).storage_view(),
+            final(self).view().len() == old(self).view().len() + count,
+            final(self).view().subrange(0, old(self).view().len() as int) == old(self).view(),
+    {
+        assert!(count <= self.window());
+        let _capacity = self.capacity();
+        assert(self.length + count <= _capacity);
+        self.length += count;
+    }
+}
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    /// Return the largest contiguous slice of unallocated buffer elements starting
+    /// at the given offset past the last allocated element, and up to the given size.
+    #[must_use]
+    #[verifier::rlimit(40)]
+    pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> (result: &mut [T])
+        requires old(self).valid(),
+        ensures final(self).valid(), result@.len() <= size,
+            result@.len() == old(self).unallocated_count(offset as int, size as int),
+            offset <= old(self).window_spec() ==> result@ == old(self).whole_view().subrange(
+                (old(self).view().len() + offset) as int, (old(self).view().len() + offset + result@.len()) as int),
+            final(self).head_spec() == old(self).head_spec(),
+            final(self).view() == old(self).view(),
+            final(self).whole_view() == if offset > old(self).window_spec() { old(self).whole_view() }
+                else { old(self).whole_view().subrange(0, (old(self).view().len() + offset) as int)
+                    + final(result)@
+                    + old(self).whole_view().subrange((old(self).view().len() + offset + result@.len()) as int, old(self).whole_view().len() as int) },
+            final(self).storage_view().len() == old(self).storage_view().len(),
+    {
+        // We can't access past the end of unallocated data.
+        if offset > self.window() {
+            return &mut [];
+        }
+        let _capacity = self.capacity();
+        assert(self.length + offset <= _capacity);
+        let start_at = self.get_idx(self.length + offset);
+        // We can't enqueue more than there is free space.
+        let clamped_window = self.window() - offset;
+        if size > clamped_window {
+            size = clamped_window
+        }
+        // We can't contiguously enqueue past the end of the storage.
+        let until_end = self.capacity() - start_at;
+        if size > until_end {
+            size = until_end
+        }
+
+        &mut self.storage[start_at..start_at + size]
+    }
+
+    /// Dequeue the given number of allocated buffer elements.
+    ///
+    /// # Panics
+    /// Panics if the number of elements given exceeds the number of allocated elements.
+    pub fn dequeue_allocated(&mut self, count: usize)
+        requires old(self).valid(), count <= old(self).view().len(),
+        ensures final(self).valid(), final(self).storage_view() == old(self).storage_view(),
+            final(self).view() == old(self).view().subrange(count as int, old(self).view().len() as int),
+    {
+        assert!(count <= self.len());
+        let ghost before = self.view();
+        self.length -= count;
+        self.read_at = self.get_idx(count);
+        proof {
+            assert forall|i: int| 0 <= i < self.length implies
+                #[trigger] self.view()[i] == before[i + count] by {}
+            assert(self.view() =~= before.subrange(count as int, before.len() as int));
+        }
+    }
+}
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    #[must_use]
+    pub fn enqueue_many(&mut self, size: usize) -> (result: &mut [T])
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            result@.len() == old(self).enqueue_count(size as int),
+            final(self).head_spec() == if old(self).view().len() == 0 { 0 } else { old(self).head_spec() },
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            final(self).view() == old(self).view() + final(result)@,
+    {
+        if self.length == 0 { self.read_at = 0; }
+        let start = self.get_idx(self.length);
+        let free = self.contiguous_window();
+        let size = if size < free { size } else { free };
+        let _capacity = self.capacity();
+        self.length += size;
+        &mut self.storage[start..start + size]
+    }
+
+    #[must_use]
+    pub fn dequeue_many(&mut self, size: usize) -> (result: &mut [T])
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            result@.len() == old(self).dequeue_count(size as int),
+            final(self).head_spec() == old(self).physical_index(result@.len() as int),
+            result@ == old(self).view().subrange(0, result@.len() as int),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            final(self).view() == old(self).view().subrange(result@.len() as int, old(self).view().len() as int),
+    {
+        let _capacity = self.capacity();
+        let remaining = _capacity - self.read_at;
+        let available = if self.length < remaining { self.length } else { remaining };
+        let size = if size < available { size } else { available };
+        let start = self.read_at;
+        self.read_at = self.get_idx(size);
+        self.length -= size;
+        &mut self.storage[start..start + size]
+    }
+}
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    pub fn enqueue_one(&mut self) -> (result: Result<&mut T, Full>)
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            match result {
+                Ok(slot) => old(self).view().len() < old(self).storage_view().len()
+                    && final(self).view() == old(self).view().push(*final(slot)),
+                Err(_) => old(self).view().len() == old(self).storage_view().len()
+                    && final(self).view() == old(self).view(),
+            },
+    {
+        if self.is_full() { return Err(Full); }
+        let _capacity = self.capacity();
+        let index = self.get_idx_unchecked(self.length);
+        self.length += 1;
+        Ok(&mut self.storage[index])
+    }
+
+    pub fn dequeue_one(&mut self) -> (result: Result<&mut T, Empty>)
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            match result {
+                Ok(slot) => old(self).view().len() > 0 && *slot == old(self).view()[0]
+                    && final(self).view() == old(self).view().subrange(1, old(self).view().len() as int),
+                Err(_) => old(self).view().len() == 0 && final(self).view() == old(self).view(),
+            },
+    {
+        if self.is_empty() { return Err(Empty); }
+        let slice = self.dequeue_many(1);
+        Ok(&mut slice[0])
+    }
+
+    #[must_use]
+    pub fn enqueue_slice(&mut self, data: &[T]) -> (result: usize)
+    where T: Copy,
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            result == if data@.len() < old(self).window_spec() { data@.len() as int } else { old(self).window_spec() },
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            final(self).view() == old(self).view() + data@.subrange(0, result as int),
+    {
+        let first = {
+            let slice = self.enqueue_many(data.len());
+            let size = slice.len();
+            slice.copy_from_slice(&data[..size]);
+            size
+        };
+        let second = {
+            let slice = self.enqueue_many(data.len() - first);
+            let size = slice.len();
+            slice.copy_from_slice(&data[first..first + size]);
+            size
+        };
+        first + second
+    }
+
+    #[must_use]
+    pub fn dequeue_slice(&mut self, data: &mut [T]) -> (result: usize)
+    where T: Copy,
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            result == if old(data)@.len() < old(self).view().len() { old(data)@.len() } else { old(self).view().len() },
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            final(data)@ == old(self).view().subrange(0, result as int)
+                + old(data)@.subrange(result as int, old(data)@.len() as int),
+            final(self).view() == old(self).view().subrange(result as int, old(self).view().len() as int),
+    {
+        let first = {
+            let slice = self.dequeue_many(data.len());
+            let size = slice.len();
+            data[..size].copy_from_slice(slice);
+            size
+        };
+        let second = {
+            let slice = self.dequeue_many(data.len() - first);
+            let size = slice.len();
+            data[first..first + size].copy_from_slice(slice);
+            size
+        };
+        first + second
+    }
+}
+impl<'a, T: 'a> RingBuffer<'a, T> {
+    #[must_use]
+    pub fn read_allocated(&mut self, offset: usize, data: &mut [T]) -> (result: usize)
+    where T: Copy,
+        requires old(self).valid(),
+        ensures final(self).valid(), final(self).whole_view() == old(self).whole_view(),
+            final(self).view() == old(self).view(),
+            result == if offset > old(self).view().len() { 0 }
+                else if old(data)@.len() < old(self).view().len() - offset { old(data)@.len() as int }
+                else { old(self).view().len() - offset },
+            final(data)@ == if offset > old(self).view().len() { old(data)@ }
+                else { old(self).view().subrange(offset as int, (offset + result) as int)
+                    + old(data)@.subrange(result as int, old(data)@.len() as int) },
+    {
+        if offset > self.length { return 0; }
+        let first = {
+            let slice = self.get_allocated(offset, data.len());
+            let size = slice.len();
+            data[..size].copy_from_slice(slice);
+            size
+        };
+        let second = {
+            let slice = self.get_allocated(offset + first, data.len() - first);
+            let size = slice.len();
+            data[first..first + size].copy_from_slice(slice);
+            size
+        };
+        first + second
+    }
+
+    #[must_use]
+    pub fn write_unallocated(&mut self, offset: usize, data: &[T]) -> (result: usize)
+    where T: Copy,
+        requires old(self).valid(),
+        ensures final(self).valid(), final(self).view() == old(self).view(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            result == if offset > old(self).window_spec() { 0 }
+                else if data@.len() < old(self).window_spec() - offset { data@.len() as int }
+                else { old(self).window_spec() - offset },
+            final(self).whole_view() == if offset > old(self).window_spec() { old(self).whole_view() }
+                else { old(self).whole_view().subrange(0, (old(self).view().len() + offset) as int)
+                    + data@.subrange(0, result as int)
+                    + old(self).whole_view().subrange((old(self).view().len() + offset + result) as int, old(self).whole_view().len() as int) },
+    {
+        if offset > self.window() { return 0; }
+        let _capacity = self.capacity();
+        let first = {
+            let slice = self.get_unallocated(offset, data.len());
+            let size = slice.len();
+            slice.copy_from_slice(&data[..size]);
+            size
+        };
+        let second = {
+            let slice = self.get_unallocated(offset + first, data.len() - first);
+            let size = slice.len();
+            slice.copy_from_slice(&data[first..first + size]);
+            size
+        };
+        first + second
+    }
+}
 impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Call `f` with a single buffer element, and enqueue the element if `f`
     /// returns successfully, or return `Err(Full)` if the buffer is full.
-    pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Full>
+    pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> (result: Result<Result<R, E>, Full>)
     where
         F: FnOnce(&'b mut T) -> Result<R, E>,
+        requires old(self).valid(),
+            forall|element: &'b mut T| f.requires((element,)),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            final(self).head_spec() == old(self).head_spec(),
+            match result {
+                Err(_) => old(self).window_spec() == 0 && final(self).view() == old(self).view(),
+                Ok(out) => old(self).window_spec() > 0 && match out {
+                    Ok(_) => final(self).view().len() == old(self).view().len() + 1
+                        && final(self).view().subrange(0, old(self).view().len() as int) == old(self).view(),
+                    Err(_) => final(self).view() == old(self).view(),
+                },
+            },
     {
         if self.is_full() {
             return Err(Full);
         }
 
+        let _capacity = self.capacity();
         let index = self.get_idx_unchecked(self.length);
         let res = f(&mut self.storage[index]);
         if res.is_ok() {
@@ -132,19 +553,23 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         Ok(res)
     }
 
-    /// Enqueue a single element into the buffer, and return a reference to it,
-    /// or return `Err(Full)` if the buffer is full.
-    ///
-    /// This function is a shortcut for `ring_buf.enqueue_one_with(Ok)`.
-    pub fn enqueue_one(&mut self) -> Result<&mut T, Full> {
-        self.enqueue_one_with(Ok)?
-    }
-
     /// Call `f` with a single buffer element, and dequeue the element if `f`
     /// returns successfully, or return `Err(Empty)` if the buffer is empty.
-    pub fn dequeue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Empty>
+    pub fn dequeue_one_with<'b, R, E, F>(&'b mut self, f: F) -> (result: Result<Result<R, E>, Empty>)
     where
         F: FnOnce(&'b mut T) -> Result<R, E>,
+        requires old(self).valid(),
+            forall|element: &'b mut T| f.requires((element,)),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            match result {
+                Err(_) => old(self).view().len() == 0 && final(self).view() == old(self).view(),
+                Ok(out) => old(self).view().len() > 0 && match out {
+                    Ok(_) => final(self).view() == old(self).view().subrange(1, old(self).view().len() as int),
+                    Err(_) => final(self).view().len() == old(self).view().len()
+                        && final(self).view().subrange(1, final(self).view().len() as int) == old(self).view().subrange(1, old(self).view().len() as int),
+                },
+            },
     {
         if self.is_empty() {
             return Err(Empty);
@@ -160,27 +585,23 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         Ok(res)
     }
 
-    /// Dequeue an element from the buffer, and return a reference to it,
-    /// or return `Err(Empty)` if the buffer is empty.
-    ///
-    /// This function is a shortcut for `ring_buf.dequeue_one_with(Ok)`.
-    pub fn dequeue_one(&mut self) -> Result<&mut T, Empty> {
-        self.dequeue_one_with(Ok)?
-    }
-}
-
-/// This is the "continuous" ring buffer interface: it operates with element slices,
-/// and boundary conditions (empty/full) simply result in empty slices.
-impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Call `f` with the largest contiguous slice of unallocated buffer elements,
     /// and enqueue the amount of elements returned by `f`.
     ///
     /// # Panics
     /// This function panics if the amount of elements returned by `f` is larger
     /// than the size of the slice passed into it.
-    pub fn enqueue_many_with<'b, R, F>(&'b mut self, f: F) -> (usize, R)
+    pub fn enqueue_many_with<'b, R, F>(&'b mut self, f: F) -> (result: (usize, R))
     where
         F: FnOnce(&'b mut [T]) -> (usize, R),
+        requires old(self).valid(),
+            forall|slice: &'b mut [T]| f.requires((slice,)),
+            forall|slice: &'b mut [T], output: (usize, R)| f.ensures((slice,), output) ==> output.0 <= slice@.len(),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            result.0 <= old(self).enqueue_count(usize::MAX as int),
+            final(self).view().len() == old(self).view().len() + result.0,
+            final(self).view().subrange(0, old(self).view().len() as int) == old(self).view(),
     {
         if self.length == 0 {
             // Ring is currently empty. Reset `read_at` to optimize
@@ -188,6 +609,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             self.read_at = 0;
         }
 
+        let _capacity = self.capacity();
         let write_at = self.get_idx(self.length);
         let max_size = self.contiguous_window();
         let (size, result) = f(&mut self.storage[write_at..write_at + max_size]);
@@ -196,608 +618,99 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         (size, result)
     }
 
-    /// Enqueue a slice of elements up to the given size into the buffer,
-    /// and return a reference to them.
-    ///
-    /// This function may return a slice smaller than the given size
-    /// if the free space in the buffer is not contiguous.
-    #[must_use]
-    pub fn enqueue_many(&mut self, size: usize) -> &mut [T] {
-        self.enqueue_many_with(|buf| {
-            let size = cmp::min(size, buf.len());
-            (size, &mut buf[..size])
-        })
-        .1
-    }
-
-    /// Enqueue as many elements from the given slice into the buffer as possible,
-    /// and return the amount of elements that could fit.
-    #[must_use]
-    pub fn enqueue_slice(&mut self, data: &[T]) -> usize
-    where
-        T: Copy,
-    {
-        let (size_1, data) = self.enqueue_many_with(|buf| {
-            let size = cmp::min(buf.len(), data.len());
-            buf[..size].copy_from_slice(&data[..size]);
-            (size, &data[size..])
-        });
-        let (size_2, ()) = self.enqueue_many_with(|buf| {
-            let size = cmp::min(buf.len(), data.len());
-            buf[..size].copy_from_slice(&data[..size]);
-            (size, ())
-        });
-        size_1 + size_2
-    }
-
     /// Call `f` with the largest contiguous slice of allocated buffer elements,
     /// and dequeue the amount of elements returned by `f`.
     ///
     /// # Panics
     /// This function panics if the amount of elements returned by `f` is larger
     /// than the size of the slice passed into it.
-    pub fn dequeue_many_with<'b, R, F>(&'b mut self, f: F) -> (usize, R)
+    pub fn dequeue_many_with<'b, R, F>(&'b mut self, f: F) -> (result: (usize, R))
     where
         F: FnOnce(&'b mut [T]) -> (usize, R),
+        requires old(self).valid(),
+            forall|slice: &'b mut [T]| f.requires((slice,)),
+            forall|slice: &'b mut [T], output: (usize, R)| f.ensures((slice,), output) ==> output.0 <= slice@.len(),
+        ensures final(self).valid(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
+            result.0 <= old(self).dequeue_count(usize::MAX as int),
+            final(self).view().len() == old(self).view().len() - result.0,
+            final(self).view().subrange(old(self).dequeue_count(usize::MAX as int) - result.0, final(self).view().len() as int)
+                == old(self).view().subrange(old(self).dequeue_count(usize::MAX as int), old(self).view().len() as int),
     {
-        let capacity = self.capacity();
-        let max_size = cmp::min(self.len(), capacity - self.read_at);
+        let _capacity = self.capacity();
+        let max_size = { let a = self.len(); let b = _capacity - self.read_at; if a < b { a } else { b } };
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
-        self.read_at = if capacity > 0 {
-            (self.read_at + size) % capacity
+        self.read_at = if _capacity > 0 {
+            let until_end = _capacity - self.read_at;
+            if size < until_end { self.read_at + size } else { size - until_end }
         } else {
             0
         };
         self.length -= size;
         (size, result)
     }
-
-    /// Dequeue a slice of elements up to the given size from the buffer,
-    /// and return a reference to them.
-    ///
-    /// This function may return a slice smaller than the given size
-    /// if the allocated space in the buffer is not contiguous.
-    #[must_use]
-    pub fn dequeue_many(&mut self, size: usize) -> &mut [T] {
-        self.dequeue_many_with(|buf| {
-            let size = cmp::min(size, buf.len());
-            (size, &mut buf[..size])
-        })
-        .1
-    }
-
-    /// Dequeue as many elements from the buffer into the given slice as possible,
-    /// and return the amount of elements that could fit.
-    #[must_use]
-    pub fn dequeue_slice(&mut self, data: &mut [T]) -> usize
-    where
-        T: Copy,
-    {
-        let (size_1, data) = self.dequeue_many_with(|buf| {
-            let size = cmp::min(buf.len(), data.len());
-            data[..size].copy_from_slice(&buf[..size]);
-            (size, &mut data[size..])
-        });
-        let (size_2, ()) = self.dequeue_many_with(|buf| {
-            let size = cmp::min(buf.len(), data.len());
-            data[..size].copy_from_slice(&buf[..size]);
-            (size, ())
-        });
-        size_1 + size_2
-    }
 }
-
-/// This is the "random access" ring buffer interface: it operates with element slices,
-/// and allows to access elements of the buffer that are not adjacent to its head or tail.
 impl<'a, T: 'a> RingBuffer<'a, T> {
-    /// Return the largest contiguous slice of unallocated buffer elements starting
-    /// at the given offset past the last allocated element, and up to the given size.
-    #[must_use]
-    pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> &mut [T] {
-        let start_at = self.get_idx(self.length + offset);
-        // We can't access past the end of unallocated data.
-        if offset > self.window() {
-            return &mut [];
-        }
-        // We can't enqueue more than there is free space.
-        let clamped_window = self.window() - offset;
-        if size > clamped_window {
-            size = clamped_window
-        }
-        // We can't contiguously enqueue past the end of the storage.
-        let until_end = self.capacity() - start_at;
-        if size > until_end {
-            size = until_end
-        }
-
-        &mut self.storage[start_at..start_at + size]
-    }
-
-    /// Write as many elements from the given slice into unallocated buffer elements
-    /// starting at the given offset past the last allocated element, and return
-    /// the amount written.
-    #[must_use]
-    pub fn write_unallocated(&mut self, offset: usize, data: &[T]) -> usize
-    where
-        T: Copy,
+    /// Clear the ring buffer and invoke Resettable::reset on every storage element.
+    /// Resettable currently has no value-level reset predicate; this contract
+    /// guarantees the empty queue and stable capacity, not a particular reset value.
+    pub fn reset(&mut self)
+    where T: Resettable,
+        requires old(self).valid(),
+        ensures final(self).valid(), final(self).view() == Seq::<T>::empty(),
+            final(self).storage_view().len() == old(self).storage_view().len(),
     {
-        let (size_1, offset, data) = {
-            let slice = self.get_unallocated(offset, data.len());
-            let slice_len = slice.len();
-            slice.copy_from_slice(&data[..slice_len]);
-            (slice_len, offset + slice_len, &data[slice_len..])
-        };
-        let size_2 = {
-            let slice = self.get_unallocated(offset, data.len());
-            let slice_len = slice.len();
-            slice.copy_from_slice(&data[..slice_len]);
-            slice_len
-        };
-        size_1 + size_2
-    }
-
-    /// Enqueue the given number of unallocated buffer elements.
-    ///
-    /// # Panics
-    /// Panics if the number of elements given exceeds the number of unallocated elements.
-    pub fn enqueue_unallocated(&mut self, count: usize) {
-        assert!(count <= self.window());
-        self.length += count;
-    }
-
-    /// Return the largest contiguous slice of allocated buffer elements starting
-    /// at the given offset past the first allocated element, and up to the given size.
-    #[must_use]
-    pub fn get_allocated(&self, offset: usize, mut size: usize) -> &[T] {
-        let start_at = self.get_idx(offset);
-        // We can't read past the end of the allocated data.
-        if offset > self.length {
-            return &mut [];
+        let _capacity = self.capacity();
+        self.clear();
+        assert(self.view().len() == 0);
+        assert(self.view().len() == self.length);
+        assert(self.length == 0);
+        let mut i = 0;
+        while i < _capacity
+            invariant self.valid(), self.length == 0,
+                self.storage@.len() == _capacity, i <= _capacity,
+            decreases _capacity - i,
+        {
+            self.storage[i].reset();
+            i += 1;
         }
-        // We can't read more than we have allocated.
-        let clamped_length = self.length - offset;
-        if size > clamped_length {
-            size = clamped_length
-        }
-        // We can't contiguously dequeue past the end of the storage.
-        let until_end = self.capacity() - start_at;
-        if size > until_end {
-            size = until_end
-        }
-
-        &self.storage[start_at..start_at + size]
-    }
-
-    /// Read as many elements from allocated buffer elements into the given slice
-    /// starting at the given offset past the first allocated element, and return
-    /// the amount read.
-    #[must_use]
-    pub fn read_allocated(&mut self, offset: usize, data: &mut [T]) -> usize
-    where
-        T: Copy,
-    {
-        let (size_1, offset, data) = {
-            let slice = self.get_allocated(offset, data.len());
-            data[..slice.len()].copy_from_slice(slice);
-            (slice.len(), offset + slice.len(), &mut data[slice.len()..])
-        };
-        let size_2 = {
-            let slice = self.get_allocated(offset, data.len());
-            data[..slice.len()].copy_from_slice(slice);
-            slice.len()
-        };
-        size_1 + size_2
-    }
-
-    /// Dequeue the given number of allocated buffer elements.
-    ///
-    /// # Panics
-    /// Panics if the number of elements given exceeds the number of allocated elements.
-    pub fn dequeue_allocated(&mut self, count: usize) {
-        assert!(count <= self.len());
-        self.length -= count;
-        self.read_at = self.get_idx(count);
     }
 }
 
+#[cfg(verus_keep_ghost)]
+impl<'a, T: 'a> vstd::std_specs::convert::FromSpecImpl<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
+    open spec fn obeys_from_spec() -> bool { true }
+    closed spec fn from_spec(storage: ManagedSlice<'a, T>) -> Self {
+        Self { storage, read_at: 0, length: 0 }
+    }
+}
 impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
-    fn from(slice: ManagedSlice<'a, T>) -> RingBuffer<'a, T> {
-        RingBuffer::new(slice)
+    fn from(storage: ManagedSlice<'a, T>) -> (result: Self)
+        ensures result.valid(), result.view() == Seq::<T>::empty(), result.storage_view() == storage@,
+    {
+        Self { storage, read_at: 0, length: 0 }
     }
 }
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_buffer_length_changes() {
-        let mut ring = RingBuffer::new(vec![0; 2]);
-        assert!(ring.is_empty());
-        assert!(!ring.is_full());
-        assert_eq!(ring.len(), 0);
-        assert_eq!(ring.capacity(), 2);
-        assert_eq!(ring.window(), 2);
-
-        ring.length = 1;
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-        assert_eq!(ring.len(), 1);
-        assert_eq!(ring.capacity(), 2);
-        assert_eq!(ring.window(), 1);
-
-        ring.length = 2;
-        assert!(!ring.is_empty());
-        assert!(ring.is_full());
-        assert_eq!(ring.len(), 2);
-        assert_eq!(ring.capacity(), 2);
-        assert_eq!(ring.window(), 0);
-    }
-
-    #[test]
-    fn test_buffer_enqueue_dequeue_one_with() {
-        let mut ring = RingBuffer::new(vec![0; 5]);
-        assert_eq!(
-            ring.dequeue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Empty)
-        );
-
-        ring.enqueue_one_with(Ok::<_, ()>).unwrap().unwrap();
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-
-        for i in 1..5 {
-            ring.enqueue_one_with(|e| Ok::<_, ()>(*e = i))
-                .unwrap()
-                .unwrap();
-            assert!(!ring.is_empty());
-        }
-        assert!(ring.is_full());
-        assert_eq!(
-            ring.enqueue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Full)
-        );
-
-        for i in 0..5 {
-            assert_eq!(
-                ring.dequeue_one_with(|e| Ok::<_, ()>(*e)).unwrap().unwrap(),
-                i
-            );
-            assert!(!ring.is_full());
-        }
-        assert_eq!(
-            ring.dequeue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Empty)
-        );
-        assert!(ring.is_empty());
-    }
-
-    #[test]
-    fn test_buffer_enqueue_dequeue_one() {
-        let mut ring = RingBuffer::new(vec![0; 5]);
-        assert_eq!(ring.dequeue_one(), Err(Empty));
-
-        ring.enqueue_one().unwrap();
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-
-        for i in 1..5 {
-            *ring.enqueue_one().unwrap() = i;
-            assert!(!ring.is_empty());
-        }
-        assert!(ring.is_full());
-        assert_eq!(ring.enqueue_one(), Err(Full));
-
-        for i in 0..5 {
-            assert_eq!(*ring.dequeue_one().unwrap(), i);
-            assert!(!ring.is_full());
-        }
-        assert_eq!(ring.dequeue_one(), Err(Empty));
-        assert!(ring.is_empty());
-    }
-
-    #[test]
-    fn test_buffer_enqueue_many_with() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(
-            ring.enqueue_many_with(|buf| {
-                assert_eq!(buf.len(), 12);
-                buf[0..2].copy_from_slice(b"ab");
-                (2, true)
-            }),
-            (2, true)
-        );
-        assert_eq!(ring.len(), 2);
-        assert_eq!(&ring.storage[..], b"ab..........");
-
-        ring.enqueue_many_with(|buf| {
-            assert_eq!(buf.len(), 12 - 2);
-            buf[0..4].copy_from_slice(b"cdXX");
-            (2, ())
-        });
-        assert_eq!(ring.len(), 4);
-        assert_eq!(&ring.storage[..], b"abcdXX......");
-
-        ring.enqueue_many_with(|buf| {
-            assert_eq!(buf.len(), 12 - 4);
-            buf[0..4].copy_from_slice(b"efgh");
-            (4, ())
-        });
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"abcdefgh....");
-
-        for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
-        }
-        assert_eq!(ring.len(), 4);
-        assert_eq!(&ring.storage[..], b"....efgh....");
-
-        ring.enqueue_many_with(|buf| {
-            assert_eq!(buf.len(), 12 - 8);
-            buf[0..4].copy_from_slice(b"ijkl");
-            (4, ())
-        });
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"....efghijkl");
-
-        ring.enqueue_many_with(|buf| {
-            assert_eq!(buf.len(), 4);
-            buf[0..4].copy_from_slice(b"abcd");
-            (4, ())
-        });
-        assert_eq!(ring.len(), 12);
-        assert_eq!(&ring.storage[..], b"abcdefghijkl");
-
-        for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
-        }
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"abcd....ijkl");
-    }
-
-    #[test]
-    fn test_buffer_enqueue_many() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        ring.enqueue_many(8).copy_from_slice(b"abcdefgh");
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"abcdefgh....");
-
-        ring.enqueue_many(8).copy_from_slice(b"ijkl");
-        assert_eq!(ring.len(), 12);
-        assert_eq!(&ring.storage[..], b"abcdefghijkl");
-    }
-
-    #[test]
-    fn test_buffer_enqueue_slice() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.enqueue_slice(b"abcdefgh"), 8);
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"abcdefgh....");
-
-        for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
-        }
-        assert_eq!(ring.len(), 4);
-        assert_eq!(&ring.storage[..], b"....efgh....");
-
-        assert_eq!(ring.enqueue_slice(b"ijklabcd"), 8);
-        assert_eq!(ring.len(), 12);
-        assert_eq!(&ring.storage[..], b"abcdefghijkl");
-    }
-
-    #[test]
-    fn test_buffer_dequeue_many_with() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.enqueue_slice(b"abcdefghijkl"), 12);
-
-        assert_eq!(
-            ring.dequeue_many_with(|buf| {
-                assert_eq!(buf.len(), 12);
-                assert_eq!(buf, b"abcdefghijkl");
-                buf[..4].copy_from_slice(b"....");
-                (4, true)
-            }),
-            (4, true)
-        );
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"....efghijkl");
-
-        ring.dequeue_many_with(|buf| {
-            assert_eq!(buf, b"efghijkl");
-            buf[..4].copy_from_slice(b"....");
-            (4, ())
-        });
-        assert_eq!(ring.len(), 4);
-        assert_eq!(&ring.storage[..], b"........ijkl");
-
-        assert_eq!(ring.enqueue_slice(b"abcd"), 4);
-        assert_eq!(ring.len(), 8);
-
-        ring.dequeue_many_with(|buf| {
-            assert_eq!(buf, b"ijkl");
-            buf[..4].copy_from_slice(b"....");
-            (4, ())
-        });
-        ring.dequeue_many_with(|buf| {
-            assert_eq!(buf, b"abcd");
-            buf[..4].copy_from_slice(b"....");
-            (4, ())
-        });
-        assert_eq!(ring.len(), 0);
-        assert_eq!(&ring.storage[..], b"............");
-    }
-
-    #[test]
-    fn test_buffer_dequeue_many() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.enqueue_slice(b"abcdefghijkl"), 12);
-
-        {
-            let buf = ring.dequeue_many(8);
-            assert_eq!(buf, b"abcdefgh");
-            buf.copy_from_slice(b"........");
-        }
-        assert_eq!(ring.len(), 4);
-        assert_eq!(&ring.storage[..], b"........ijkl");
-
-        {
-            let buf = ring.dequeue_many(8);
-            assert_eq!(buf, b"ijkl");
-            buf.copy_from_slice(b"....");
-        }
-        assert_eq!(ring.len(), 0);
-        assert_eq!(&ring.storage[..], b"............");
-    }
-
-    #[test]
-    fn test_buffer_dequeue_slice() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.enqueue_slice(b"abcdefghijkl"), 12);
-
-        {
-            let mut buf = [0; 8];
-            assert_eq!(ring.dequeue_slice(&mut buf[..]), 8);
-            assert_eq!(&buf[..], b"abcdefgh");
-            assert_eq!(ring.len(), 4);
-        }
-
-        assert_eq!(ring.enqueue_slice(b"abcd"), 4);
-
-        {
-            let mut buf = [0; 8];
-            assert_eq!(ring.dequeue_slice(&mut buf[..]), 8);
-            assert_eq!(&buf[..], b"ijklabcd");
-            assert_eq!(ring.len(), 0);
-        }
-    }
-
-    #[test]
-    fn test_buffer_get_unallocated() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.get_unallocated(16, 4), b"");
-
-        {
-            let buf = ring.get_unallocated(0, 4);
-            buf.copy_from_slice(b"abcd");
-        }
-        assert_eq!(&ring.storage[..], b"abcd........");
-
-        let buf_enqueued = ring.enqueue_many(4);
-        assert_eq!(buf_enqueued.len(), 4);
-        assert_eq!(ring.len(), 4);
-
-        {
-            let buf = ring.get_unallocated(4, 8);
-            buf.copy_from_slice(b"ijkl");
-        }
-        assert_eq!(&ring.storage[..], b"abcd....ijkl");
-
-        ring.enqueue_many(8).copy_from_slice(b"EFGHIJKL");
-        ring.dequeue_many(4).copy_from_slice(b"abcd");
-        assert_eq!(ring.len(), 8);
-        assert_eq!(&ring.storage[..], b"abcdEFGHIJKL");
-
-        {
-            let buf = ring.get_unallocated(0, 8);
-            buf.copy_from_slice(b"ABCD");
-        }
-        assert_eq!(&ring.storage[..], b"ABCDEFGHIJKL");
-    }
-
-    #[test]
-    fn test_buffer_write_unallocated() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-        ring.enqueue_many(6).copy_from_slice(b"abcdef");
-        ring.dequeue_many(6).copy_from_slice(b"ABCDEF");
-
-        assert_eq!(ring.write_unallocated(0, b"ghi"), 3);
-        assert_eq!(ring.get_unallocated(0, 3), b"ghi");
-
-        assert_eq!(ring.write_unallocated(3, b"jklmno"), 6);
-        assert_eq!(ring.get_unallocated(3, 3), b"jkl");
-
-        assert_eq!(ring.write_unallocated(9, b"pqrstu"), 3);
-        assert_eq!(ring.get_unallocated(9, 3), b"pqr");
-    }
-
-    #[test]
-    fn test_buffer_get_allocated() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-
-        assert_eq!(ring.get_allocated(16, 4), b"");
-        assert_eq!(ring.get_allocated(0, 4), b"");
-
-        let len_enqueued = ring.enqueue_slice(b"abcd");
-        assert_eq!(ring.get_allocated(0, 8), b"abcd");
-        assert_eq!(len_enqueued, 4);
-
-        let len_enqueued = ring.enqueue_slice(b"efghijkl");
-        ring.dequeue_many(4).copy_from_slice(b"....");
-        assert_eq!(ring.get_allocated(4, 8), b"ijkl");
-        assert_eq!(len_enqueued, 8);
-
-        let len_enqueued = ring.enqueue_slice(b"abcd");
-        assert_eq!(ring.get_allocated(4, 8), b"ijkl");
-        assert_eq!(len_enqueued, 4);
-    }
-
-    #[test]
-    fn test_buffer_read_allocated() {
-        let mut ring = RingBuffer::new(vec![b'.'; 12]);
-        ring.enqueue_many(12).copy_from_slice(b"abcdefghijkl");
-
-        let mut data = [0; 6];
-        assert_eq!(ring.read_allocated(0, &mut data[..]), 6);
-        assert_eq!(&data[..], b"abcdef");
-
-        ring.dequeue_many(6).copy_from_slice(b"ABCDEF");
-        ring.enqueue_many(3).copy_from_slice(b"mno");
-
-        let mut data = [0; 6];
-        assert_eq!(ring.read_allocated(3, &mut data[..]), 6);
-        assert_eq!(&data[..], b"jklmno");
-
-        let mut data = [0; 6];
-        assert_eq!(ring.read_allocated(6, &mut data[..]), 3);
-        assert_eq!(&data[..], b"mno\x00\x00\x00");
-    }
-
-    #[test]
-    fn test_buffer_with_no_capacity() {
-        let mut no_capacity: RingBuffer<u8> = RingBuffer::new(vec![]);
-
-        // Call all functions that calculate the remainder against rx_buffer.capacity()
-        // with a backing storage with a length of 0.
-        assert_eq!(no_capacity.get_unallocated(0, 0), &[]);
-        assert_eq!(no_capacity.get_allocated(0, 0), &[]);
-        no_capacity.dequeue_allocated(0);
-        assert_eq!(no_capacity.enqueue_many(0), &[]);
-        assert_eq!(no_capacity.enqueue_one(), Err(Full));
-        assert_eq!(no_capacity.contiguous_window(), 0);
-    }
-
-    /// Use the buffer a bit. Then empty it and put in an item of
-    /// maximum size. By detecting a length of 0, the implementation
-    /// can reset the current buffer position.
-    #[test]
-    fn test_buffer_write_wholly() {
-        let mut ring = RingBuffer::new(vec![b'.'; 8]);
-        ring.enqueue_many(2).copy_from_slice(b"ab");
-        ring.enqueue_many(2).copy_from_slice(b"cd");
-        assert_eq!(ring.len(), 4);
-        let buf_dequeued = ring.dequeue_many(4);
-        assert_eq!(buf_dequeued, b"abcd");
-        assert_eq!(ring.len(), 0);
-
-        let large = ring.enqueue_many(8);
-        assert_eq!(large.len(), 8);
-    }
+#[cfg(verus_keep_ghost)]
+fn check_fifo_wraparound() {
+    let mut storage = [0u8; 4];
+    let mut queue = RingBuffer::new(&mut storage[..]);
+    let capacity = queue.capacity();
+    assert(capacity == 4);
+    let count = queue.enqueue_slice(&[10u8, 20, 30]);
+    assert(count == 3);
+    let mut first = [0u8; 2];
+    let count = queue.dequeue_slice(&mut first);
+    assert(count == 2);
+    assert(first@ == seq![10u8, 20]);
+    let count = queue.enqueue_slice(&[40u8, 50, 60]);
+    assert(count == 3);
+    let mut rest = [0u8; 4];
+    let count = queue.dequeue_slice(&mut rest);
+    assert(count == 4);
+    assert(rest@ == seq![30u8, 40, 50, 60]);
+    let empty = queue.is_empty();
+    assert(empty);
 }
+} // verus!

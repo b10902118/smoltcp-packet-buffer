@@ -13,6 +13,7 @@ verify = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [dependencies]
+verus_builtin_macros = "=0.0.0-2026-11-15-0327"
 managed = { path = "third_party/managed", version = "0.8", default-features = false }
 defmt = { version = "1", optional = true }
 

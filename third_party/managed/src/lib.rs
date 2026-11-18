@@ -8,6 +8,10 @@ extern crate std;
 #[cfg(all(feature = "alloc", not(feature = "std")))]
 extern crate alloc;
 
+#[cfg(verus_keep_ghost)]
+extern crate vstd;
+extern crate verus_builtin_macros;
+
 mod object;
 mod slice;
 mod slotmap;
