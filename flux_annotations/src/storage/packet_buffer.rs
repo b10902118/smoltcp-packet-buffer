@@ -40,13 +40,16 @@ impl<H> PacketMetadata<H> {
 
 /// An UDP packet ring buffer.
 #[derive(Debug)]
-#[flux_rs::refined_by(mcap: int, mread: int, mlen: int, pcap: int, pread: int, plen: int)]
+#[flux_rs::refined_by(
+    mcap: int, mread: int, mlen: int, melems: Map<int, PacketMetadata>,
+    pcap: int, pread: int, plen: int, pelems: Map<int, int>
+)]
 #[flux_rs::invariant(mlen <= mcap)]
 #[flux_rs::invariant(plen <= pcap)]
 pub struct PacketBuffer<'a, H: 'a> {
-    #[flux_rs::field(RingBuffer<PacketMetadata<H>>[mcap, mread, mlen])]
+    #[flux_rs::field(RingBuffer<PacketMetadata<H>>[mcap, mread, mlen, melems])]
     metadata_ring: RingBuffer<'a, PacketMetadata<H>>,
-    #[flux_rs::field(RingBuffer<u8>[pcap, pread, plen])]
+    #[flux_rs::field(RingBuffer<u8>[pcap, pread, plen, pelems])]
     payload_ring: RingBuffer<'a, u8>,
 }
 

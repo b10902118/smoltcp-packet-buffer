@@ -3,6 +3,7 @@
 // [RFC 1940]: https://github.com/rust-lang/rust/issues/43302
 
 use core::cmp;
+use core::ops::Deref;
 use managed::ManagedSlice;
 
 use crate::storage::Resettable;
@@ -39,6 +40,59 @@ flux_rs::defs! {
     }
 }
 
+/// Storage of a ring buffer. Flux tracks its contents as `elems`, a map from slot
+/// index to element.
+//
+// Opaque: Flux can't relate `elems` to the slice contents, so the methods below are
+// trusted and their specs define the model. Writes through `DerefMut` are not
+// tracked and make `elems` unknown.
+#[derive(Debug)]
+#[flux_rs::opaque]
+#[flux_rs::refined_by(len: int, elems: Map<int, T>)]
+struct Slots<'a, T: 'a> {
+    inner: ManagedSlice<'a, T>,
+}
+
+impl<'a, T: 'a> Slots<'a, T> {
+    #[flux_rs::trusted]
+    #[flux_rs::spec(fn(ManagedSlice<T>[@n]) -> Slots<T>{v: v.len == n})]
+    fn new(inner: ManagedSlice<'a, T>) -> Self {
+        Slots { inner }
+    }
+
+    #[flux_rs::trusted]
+    #[flux_rs::spec(fn(&Slots<T>[@s], i: usize{i < s.len}) -> &T[map_select(s.elems, i)])]
+    fn get(&self, i: usize) -> &T {
+        &self.inner[i]
+    }
+
+    #[flux_rs::trusted]
+    #[flux_rs::spec(fn(self: &mut Slots<T>[@s], i: usize{i < s.len}, x: T)
+        ensures self: Slots<T>[s.len, map_store(s.elems, i, x)])]
+    fn set(&mut self, i: usize, x: T) {
+        self.inner[i] = x;
+    }
+
+    // Not a `DerefMut` impl: a trait method's `&mut self` can't change `elems`.
+    #[flux_rs::trusted]
+    #[flux_rs::spec(fn(self: &mut Slots<T>[@s]) -> &mut [T][s.len]
+        ensures self: Slots<T>{v: v.len == s.len})]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.inner
+    }
+}
+
+impl<'a, T: 'a> Deref for Slots<'a, T> {
+    type Target = [T];
+
+    #[flux_rs::trusted]
+    #[flux_rs::spec(fn(&Slots<T>[@s]) -> &[T][s.len])]
+    fn deref(&self) -> &[T] {
+        &self.inner
+    }
+}
+
+
 /// A ring buffer.
 ///
 /// This ring buffer implementation provides many ways to interact with it:
@@ -54,12 +108,13 @@ flux_rs::defs! {
 /// This implementation is suitable for both simple uses such as a FIFO queue
 /// of UDP packets, and advanced ones such as a TCP reassembly buffer.
 #[derive(Debug)]
-#[flux_rs::refined_by(cap: int, read_at: int, len: int)]
+#[flux_rs::refined_by(cap: int, read_at: int, len: int, elems: Map<int, T>)]
+#[flux_rs::invariant(0 <= read_at && 0 <= len)]
 #[flux_rs::invariant(len <= cap)]
 #[flux_rs::invariant(read_at < cap || (cap == 0 && read_at == 0))]
 pub struct RingBuffer<'a, T: 'a> {
-    #[flux_rs::field(ManagedSlice<T>[cap])]
-    storage: ManagedSlice<'a, T>,
+    #[flux_rs::field(Slots<T>[cap, elems])]
+    storage: Slots<'a, T>,
     #[flux_rs::field(usize[read_at])]
     read_at: usize,
     #[flux_rs::field(usize[len])]
@@ -76,14 +131,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         S: Into<ManagedSlice<'a, T>>,
     {
         RingBuffer {
-            storage: storage.into(),
+            storage: Slots::new(storage.into()),
             read_at: 0,
             length: 0,
         }
     }
 
     /// Clear the ring buffer.
-    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b]) ensures self: RingBuffer<T>[b.cap, 0, 0])]
+    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b]) ensures self: RingBuffer<T>[b.cap, 0, 0, b.elems])]
     pub fn clear(&mut self) {
         self.read_at = 0;
         self.length = 0;
@@ -101,7 +156,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         T: Resettable,
     {
         self.clear();
-        for elem in self.storage.iter_mut() {
+        for elem in self.storage.as_mut_slice().iter_mut() {
             elem.reset();
         }
     }
@@ -178,7 +233,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         }
 
         let index = self.get_idx_unchecked(self.length);
-        let res = f(&mut self.storage[index]);
+        let res = f(&mut self.storage.as_mut_slice()[index]);
         if res.is_ok() {
             self.length += 1;
         }
@@ -209,7 +264,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         }
 
         let next_at = self.get_idx_unchecked(1);
-        let res = f(&mut self.storage[self.read_at]);
+        let res = f(&mut self.storage.as_mut_slice()[self.read_at]);
 
         if res.is_ok() {
             self.length -= 1;
@@ -226,6 +281,53 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         ensures self: RingBuffer<T>{v: v.cap == b.cap})]
     pub fn dequeue_one(&mut self) -> Result<&mut T, Empty> {
         self.dequeue_one_with(Ok)?
+    }
+
+    /// Enqueue `value` at the back of the buffer, or return `Err(Full)` if the
+    /// buffer is full.
+    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b], value: T) -> Result<(), Full>[b.len < b.cap]
+        ensures self: RingBuffer<T>{v: v.cap == b.cap && v.read_at == b.read_at &&
+            (b.len < b.cap => v.len == b.len + 1 &&
+                v.elems == map_store(b.elems, rb_wrap(b.read_at + b.len, b.cap), value)) &&
+            (b.len >= b.cap => v.len == b.len && v.elems == b.elems)})]
+    pub fn enqueue_one_value(&mut self, value: T) -> Result<(), Full> {
+        if self.is_full() {
+            return Err(Full);
+        }
+        let index = self.get_idx_unchecked(self.length);
+        self.storage.set(index, value);
+        self.length += 1;
+        Ok(())
+    }
+
+    /// Return a reference to the element at the front of the buffer, or `None` if
+    /// the buffer is empty.
+    #[flux_rs::spec(fn(&RingBuffer<T>[@b]) -> Option<&T[map_select(b.elems, b.read_at)]>[b.len > 0])]
+    pub fn front(&self) -> Option<&T> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self.storage.get(self.read_at))
+        }
+    }
+
+    /// Dequeue the element at the front of the buffer and return it, or return
+    /// `Err(Empty)` if the buffer is empty.
+    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b]) -> Result<T[map_select(b.elems, b.read_at)], Empty>[b.len > 0]
+        ensures self: RingBuffer<T>{v: v.cap == b.cap && v.elems == b.elems &&
+            (b.len > 0 => v.len == b.len - 1 && v.read_at == rb_wrap(b.read_at + 1, b.cap)) &&
+            (b.len == 0 => v.len == b.len && v.read_at == b.read_at)})]
+    pub fn dequeue_one_value(&mut self) -> Result<T, Empty>
+    where
+        T: Copy,
+    {
+        if self.is_empty() {
+            return Err(Empty);
+        }
+        let value = *self.storage.get(self.read_at);
+        self.read_at = self.get_idx_unchecked(1);
+        self.length -= 1;
+        Ok(value)
     }
 }
 
@@ -253,7 +355,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
         let write_at = self.get_idx(self.length);
         let max_size = self.contiguous_window();
-        let (size, result) = f(&mut self.storage[write_at..write_at + max_size]);
+        let (size, result) = f(&mut self.storage.as_mut_slice()[write_at..write_at + max_size]);
         assert!(size <= max_size);
         self.length += size;
         (size, result)
@@ -268,11 +370,10 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     #[flux_rs::trusted]
     #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b], size: usize)
         -> &mut [T][rb_min(size, rb_contig(b.cap, rb_write_read_at(b.read_at, b.len), b.len))]
-        ensures self: RingBuffer<T>[
-            b.cap,
-            rb_write_read_at(b.read_at, b.len),
-            b.len + rb_min(size, rb_contig(b.cap, rb_write_read_at(b.read_at, b.len), b.len))
-        ])]
+        ensures self: RingBuffer<T>{v: v.cap == b.cap &&
+            v.read_at == rb_write_read_at(b.read_at, b.len) &&
+            v.len == b.len + rb_min(size, rb_contig(b.cap, rb_write_read_at(b.read_at, b.len), b.len))
+        })]
     pub fn enqueue_many(&mut self, size: usize) -> &mut [T] {
         self.enqueue_many_with(|buf| {
             let size = cmp::min(size, buf.len());
@@ -316,7 +417,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     {
         let capacity = self.capacity();
         let max_size = cmp::min(self.len(), capacity - self.read_at);
-        let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
+        let (size, result) = f(&mut self.storage.as_mut_slice()[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
         self.read_at = if capacity > 0 {
             (self.read_at + size) % capacity
@@ -370,7 +471,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Return the largest contiguous slice of unallocated buffer elements starting
     /// at the given offset past the last allocated element, and up to the given size.
     #[must_use]
-    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b], offset: usize, size: usize) -> &mut [T]{n: n <= size})]
+    #[flux_rs::spec(fn(self: &mut RingBuffer<T>[@b], offset: usize, size: usize) -> &mut [T]{n: n <= size}
+        ensures self: RingBuffer<T>{v: v.cap == b.cap && v.read_at == b.read_at && v.len == b.len})]
     pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> &mut [T] {
         let start_at = self.get_idx(self.length + offset);
         // We can't access past the end of unallocated data.
@@ -388,7 +490,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             size = until_end
         }
 
-        &mut self.storage[start_at..start_at + size]
+        &mut self.storage.as_mut_slice()[start_at..start_at + size]
     }
 
     /// Write as many elements from the given slice into unallocated buffer elements
@@ -482,6 +584,43 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
     fn from(slice: ManagedSlice<'a, T>) -> RingBuffer<'a, T> {
         RingBuffer::new(slice)
+    }
+}
+
+/// Unit tests for checking if the FIFO verification done acutally works.s
+#[cfg(flux)]
+#[allow(dead_code)]
+mod fifo_checks {
+    use super::RingBuffer;
+
+    // Two values enqueued into an empty ring come back in the same order, and the
+    // ring is empty again afterwards.
+    #[flux_rs::spec(fn(RingBuffer<T>{v: v.len == 0 && v.cap >= 2}, x: T, y: T)
+        -> (T[x], T[y], bool[true]))]
+    fn in_order<T: Copy>(mut ring: RingBuffer<T>, x: T, y: T) -> (T, T, bool) {
+        let _ = ring.enqueue_one_value(x);
+        let _ = ring.enqueue_one_value(y);
+        let a = ring.dequeue_one_value().unwrap();
+        let b = ring.dequeue_one_value().unwrap();
+        (a, b, ring.is_empty())
+    }
+
+    // A new value waits behind the element already in the ring.
+    #[flux_rs::spec(fn(RingBuffer<T>[@r], x: T) -> (T[map_select(r.elems, r.read_at)], T[x])
+        requires r.len == 1 && r.cap >= 2)]
+    fn behind_existing<T: Copy>(mut ring: RingBuffer<T>, x: T) -> (T, T) {
+        let _ = ring.enqueue_one_value(x);
+        let a = ring.dequeue_one_value().unwrap();
+        let b = ring.dequeue_one_value().unwrap();
+        (a, b)
+    }
+
+    // Enqueueing into a full ring fails and leaves the front element unchanged.
+    #[flux_rs::spec(fn(RingBuffer<T>[@r], x: T) -> (bool[true], T[map_select(r.elems, r.read_at)])
+        requires r.len == r.cap && r.cap > 0)]
+    fn full_rejects<T: Copy>(mut ring: RingBuffer<T>, x: T) -> (bool, T) {
+        let rejected = ring.enqueue_one_value(x).is_err();
+        (rejected, *ring.front().unwrap())
     }
 }
 
