@@ -4,6 +4,74 @@ use crate::storage::{Full, RingBuffer};
 
 use super::Empty;
 
+flux_rs::defs! {
+    fn rb_wrap(x: int, cap: int) -> int {
+        if x < cap { x } else { x - cap }
+    }
+
+    fn rb_idx(cap: int, read_at: int, idx: int) -> int {
+        if cap > 0 { rb_wrap(read_at + idx, cap) } else { 0 }
+    }
+
+    fn rb_contig(cap: int, read_at: int, len: int) -> int {
+        if cap - len < cap - rb_idx(cap, read_at, len) {
+            cap - len
+        } else {
+            cap - rb_idx(cap, read_at, len)
+        }
+    }
+
+    fn rb_write_read_at(read_at: int, len: int) -> int {
+        if len == 0 { 0 } else { read_at }
+    }
+
+    // Padding is inserted only when the payload ring is non-empty and the
+    // next packet does not fit in the current contiguous window.
+    fn pb_needs_pad(pcap: int, pread: int, plen: int, size: int) -> bool {
+        plen > 0 && rb_contig(pcap, pread, plen) < size
+    }
+
+    fn pb_pad_bytes(pcap: int, pread: int, plen: int, size: int) -> int {
+        if pb_needs_pad(pcap, pread, plen, size) {
+            rb_contig(pcap, pread, plen)
+        } else {
+            0
+        }
+    }
+
+    fn pb_pad_meta(pcap: int, pread: int, plen: int, size: int) -> int {
+        if pb_needs_pad(pcap, pread, plen, size) { 1 } else { 0 }
+    }
+
+    // True iff enqueue returns Ok. padding consumes one slot, so a full-minus-one metadata ring still
+    // fails after inserting padding.
+    fn pb_enqueue_ok(mcap: int, mlen: int, pcap: int, pread: int, plen: int, size: int) -> bool {
+        pcap >= size && mlen < mcap &&
+        if plen == 0 {
+            true
+        } else {
+            if pcap - plen < size {
+                false
+            } else {
+                if rb_contig(pcap, pread, plen) >= size {
+                    true
+                } else {
+                    pcap - plen - rb_contig(pcap, pread, plen) >= size && mlen + 1 < mcap
+                }
+            }
+        }
+    }
+
+    // Full without mutating either ring (excludes "padding then packet-slot Full").
+    fn pb_fail_unchanged(mcap: int, mlen: int, pcap: int, pread: int, plen: int, size: int) -> bool {
+        !pb_enqueue_ok(mcap, mlen, pcap, pread, plen, size) &&
+        !(pcap >= size && mlen + 1 == mcap && plen > 0 &&
+            pcap - plen >= size &&
+            rb_contig(pcap, pread, plen) < size &&
+            pcap - plen - rb_contig(pcap, pread, plen) >= size)
+    }
+}
+
 /// Size and header of a packet.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -88,8 +156,16 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// Enqueue a single packet with the given header into the buffer, and
     /// return a reference to its payload, or return `Err(Full)`
     /// if the buffer is full.
-    #[flux_rs::spec(fn(self: &mut PacketBuffer<H>[@b], size: usize, header: H) -> Result<&mut [u8][size], Full>
-        ensures self: PacketBuffer<H>{v: v.mcap == b.mcap && v.pcap == b.pcap})]
+    #[flux_rs::spec(fn(self: &mut PacketBuffer<H>[@b], size: usize, header: H)
+        -> Result<&mut [u8][size], Full>[pb_enqueue_ok(b.mcap, b.mlen, b.pcap, b.pread, b.plen, size)]
+        ensures self: PacketBuffer<H>{v: v.mcap == b.mcap && v.pcap == b.pcap && v.mread == b.mread &&
+            (pb_enqueue_ok(b.mcap, b.mlen, b.pcap, b.pread, b.plen, size) =>
+                v.mlen == b.mlen + 1 + pb_pad_meta(b.pcap, b.pread, b.plen, size) &&
+                v.plen == b.plen + size + pb_pad_bytes(b.pcap, b.pread, b.plen, size) &&
+                v.pread == rb_write_read_at(b.pread, b.plen)) &&
+            (pb_fail_unchanged(b.mcap, b.mlen, b.pcap, b.pread, b.plen, size) =>
+                v.mlen == b.mlen && v.plen == b.plen && v.pread == b.pread &&
+                v.melems == b.melems && v.pelems == b.pelems)})]
     pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
         if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
             return Err(Full);
@@ -116,14 +192,14 @@ impl<'a, H> PacketBuffer<'a, H> {
             } else {
                 // Add padding to the end of the ring buffer so that the
                 // contiguous window is at the beginning of the ring buffer.
-                *self.metadata_ring.enqueue_one()? = PacketMetadata::padding(contig_window);
+                self.metadata_ring.enqueue_one_value(PacketMetadata::padding(contig_window))?;
                 // note(discard): function does not write to the result
                 // enqueued padding buffer location
                 let _buf_enqueued = self.payload_ring.enqueue_many(contig_window);
             }
         }
 
-        *self.metadata_ring.enqueue_one()? = PacketMetadata::packet(size, header);
+        self.metadata_ring.enqueue_one_value(PacketMetadata::packet(size, header))?;
 
         let payload_buf = self.payload_ring.enqueue_many(size);
         debug_assert!(payload_buf.len() == size);
@@ -289,6 +365,54 @@ impl<'a, H> PacketBuffer<'a, H> {
     pub(crate) fn reset(&mut self) {
         self.payload_ring.clear();
         self.metadata_ring.clear();
+    }
+}
+
+/// Length accounting checks for enqueue. Compiled only under cfg(flux).
+#[cfg(flux)]
+#[allow(dead_code)]
+mod enqueue_len_checks {
+    use super::PacketBuffer;
+
+    // Empty buffer: one packet of 6 bytes makes mlen=1 and plen=6.
+    #[flux_rs::spec(fn(PacketBuffer<()>{v: v.plen == 0 && v.mlen == 0 && v.pcap >= 6 && v.mcap >= 1})
+        -> (usize[1], usize[6]))]
+    fn empty_grows(mut buf: PacketBuffer<()>) -> (usize, usize) {
+        let _ = buf.enqueue(6, ()).unwrap();
+        (buf.metadata_ring.len(), buf.payload_bytes_count())
+    }
+
+    // Packet larger than the payload ring: enqueue fails and lengths are unchanged.
+    #[flux_rs::spec(fn(PacketBuffer<()>[@b]) -> (bool[true], usize[b.mlen], usize[b.plen])
+        requires b.pcap < 32)]
+    fn too_big_unchanged(mut buf: PacketBuffer<()>) -> (bool, usize, usize) {
+        let rejected = buf.enqueue(32, ()).is_err();
+        (rejected, buf.metadata_ring.len(), buf.payload_bytes_count())
+    }
+
+    // Metadata ring already full: enqueue fails and lengths are unchanged.
+    #[flux_rs::spec(fn(PacketBuffer<()>[@b]) -> (bool[true], usize[b.mlen], usize[b.plen])
+        requires b.mlen == b.mcap && b.mcap > 0 && b.pcap >= 1)]
+    fn metadata_full_unchanged(mut buf: PacketBuffer<()>) -> (bool, usize, usize) {
+        let rejected = buf.enqueue(1, ()).is_err();
+        (rejected, buf.metadata_ring.len(), buf.payload_bytes_count())
+    }
+
+    // Packet fits in the current contiguous window: mlen += 1, plen += size.
+    #[flux_rs::spec(fn(PacketBuffer<()>{v: v.pcap >= 16 && v.pread == 0 && v.plen == 4 && v.mlen == 1 && v.mcap >= 2})
+        -> (usize[2], usize[10]))]
+    fn no_wrap_grows(mut buf: PacketBuffer<()>) -> (usize, usize) {
+        let _ = buf.enqueue(6, ()).unwrap();
+        (buf.metadata_ring.len(), buf.payload_bytes_count())
+    }
+
+    // Free space wraps: contig_window=2, size=8 needs padding of 2.
+    // mlen += 2, plen += 2 + 8.
+    #[flux_rs::spec(fn(PacketBuffer<()>{v: v.pcap == 16 && v.pread == 10 && v.plen == 4 && v.mlen == 1 && v.mcap >= 3})
+        -> (usize[3], usize[14]))]
+    fn wrap_grows_with_padding(mut buf: PacketBuffer<()>) -> (usize, usize) {
+        let _ = buf.enqueue(8, ()).unwrap();
+        (buf.metadata_ring.len(), buf.payload_bytes_count())
     }
 }
 

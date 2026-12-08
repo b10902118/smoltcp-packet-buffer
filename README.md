@@ -18,7 +18,7 @@ cd flux_annotations
 cargo flux
 ```
 
-See `flux_annotations/flux_lessons_learned.md` for results and `flux_annotations/injected_bug_tests.md` for injected-bug testing.
+
 
 ### Verus
 
