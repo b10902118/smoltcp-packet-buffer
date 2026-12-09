@@ -19,7 +19,14 @@ verus! {
 ///
 /// In-place analog of Default.
 pub trait Resettable {
-    fn reset(&mut self);
+    /// What "in its known state" means for this type. Each implementation
+    /// defines it and must prove that `reset` establishes it.
+    spec fn is_reset(&self) -> bool;
+
+    fn reset(&mut self)
+        ensures
+            final(self).is_reset(),
+    ;
 }
 
 /// Error returned when enqueuing into a full buffer.

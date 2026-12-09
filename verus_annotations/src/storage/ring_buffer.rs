@@ -99,8 +99,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         if self.cap() == 0 {
             0
         } else {
-            let a = (self.cap() - self.length) as nat;
-            let b = (self.cap() - self.phys(self.length as int)) as nat;
+            let a = (self.cap() - self.length) as nat; //data has wrapped
+            let b = (self.cap() - self.phys(self.length as int)) as nat; //data doesn't wrap
             if a < b { a } else { b }
         }
     }
@@ -179,7 +179,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Clear the ring buffer, and reset every element.
     ///
-    /// Verifies: the buffer becomes empty, capacity is unchanged.
+    /// Verifies: the buffer becomes empty, capacity is unchanged, and every
+    /// slot satisfies `T::is_reset()` (the spec of `Resettable::reset`).
     /// (Port note: upstream uses `iter_mut()`; this is the same loop by index.)
     pub fn reset(&mut self)
     where
@@ -190,6 +191,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             final(self).wf(),
             final(self).cap() == old(self).cap(),
             final(self).view() == Seq::<T>::empty(),
+            forall|i: int| 0 <= i < final(self).cap() ==> #[trigger] final(self).ring()[i].is_reset(),
     {
         self.clear();
         let storage = self.storage.as_mut_slice();
@@ -199,6 +201,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             invariant
                 n == storage@.len(),
                 i <= n,
+                // every slot before `i` has been reset, and stays reset
+                forall|j: int| 0 <= j < i ==> #[trigger] storage@[j].is_reset(),
             decreases n - i,
         {
             storage[i].reset();
@@ -300,7 +304,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     fn get_idx_unchecked(&self, idx: usize) -> (r: usize)
         requires
             self.wf(),
-            self.cap() > 0,
+            self.cap() > 0, //move the check to requires
             idx <= self.cap(),
         ensures
             r == self.phys(idx as int),
@@ -323,9 +327,12 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Call `f` with a single buffer element, and enqueue the element if `f`
     /// returns successfully, or return `Err(Full)` if the buffer is full.
     ///
-    /// Verifies (indexing only): no overflow, out-of-bounds index, or division
-    /// by zero; if full, returns `Err(Full)` and the length is unchanged;
-    /// otherwise returns `Ok`, and the length grows by 1 iff `f` returned `Ok`.
+    /// Verifies: no overflow, out-of-bounds index, or division by zero.
+    /// If full: returns `Err(Full)` and nothing changes.
+    /// Otherwise: returns `Ok`; `f` may only change the first free slot (queue
+    /// position `len`), every other slot keeps its value, and if `f` returned
+    /// `Ok` the queue becomes the old queue with that slot's final value pushed
+    /// on the end (otherwise the queue is unchanged).
     /// Capacity never changes and the buffer stays well-formed.
     pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> (r: Result<Result<R, E>, Full>)
     where
@@ -338,14 +345,20 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             final(self).cap() == old(self).cap(),
             old(self).view().len() == old(self).cap() ==> {
                 &&& r is Err
-                &&& final(self).view().len() == old(self).view().len()
+                &&& final(self).ring() == old(self).ring()
+                &&& final(self).view() == old(self).view()
             },
             old(self).view().len() < old(self).cap() ==> {
+                let len = old(self).view().len() as int;
+                let v = final(self).ring()[len];  // what ends up in the slot
                 &&& r is Ok
-                &&& final(self).view().len() == if r->Ok_0 is Ok {
-                    old(self).view().len() + 1
+                // only the slot at queue position `len` changed
+                &&& final(self).ring() == old(self).ring().update(len, v)
+                // the slot's value is enqueued iff `f` returned `Ok`
+                &&& final(self).view() == if r->Ok_0 is Ok {
+                    old(self).view().push(v)
                 } else {
-                    old(self).view().len()
+                    old(self).view()
                 }
             },
     {
@@ -353,10 +366,28 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Full);
         }
 
+        let ghost old_self = *self;
+        let ghost fin = *final(self);
         let index = self.get_idx_unchecked(self.length);
-        let res = f(&mut self.storage.as_mut_slice()[index]); //verus can't use deref
+        // Verus can't use the `DerefMut` impl, so go through `as_mut_slice`.
+        let e = &mut self.storage.as_mut_slice()[index];
+        // Snapshot the value the slot will end up holding, before `e` is lent
+        // to `f` (after that, the proof can't mention `e`).
+        let ghost v = *final(e);
+        let res = f(e);
         if res.is_ok() {
             self.length += 1;
+        }
+        proof {
+            let len = old_self.length as int;
+            // `index` is the physical slot of queue position `len`, so only
+            // ring position `len` changes.
+            assert(fin.ring() =~= old_self.ring().update(len, v));
+            if res is Ok {
+                assert(fin.view() =~= old_self.view().push(v));
+            } else {
+                assert(fin.view() =~= old_self.view());
+            }
         }
         Ok(res)
     }
