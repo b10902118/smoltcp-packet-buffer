@@ -3,8 +3,11 @@ use crate::managed::ManagedSlice;
 use crate::storage::{Full, RingBuffer};
 
 use super::Empty;
+use vstd::prelude::*;
 
+verus! {
 /// Size and header of a packet.
+#[verifier::allow(autoderive_clone_without_spec)]
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PacketMetadata<H> {
@@ -14,26 +17,33 @@ pub struct PacketMetadata<H> {
 
 impl<H> PacketMetadata<H> {
     /// Empty packet description.
+    #[verifier::external_body]
     pub const EMPTY: PacketMetadata<H> = PacketMetadata {
         size: 0,
         header: None,
     };
 
-    fn padding(size: usize) -> PacketMetadata<H> {
+    fn padding(size: usize) -> (r: PacketMetadata<H>) 
+    ensures r.size == size, r.header is None
+    { 
         PacketMetadata {
             size: size,
             header: None,
         }
     }
 
-    fn packet(size: usize, header: H) -> PacketMetadata<H> {
+    fn packet(size: usize, header: H) -> (r: PacketMetadata<H>) 
+    ensures r.size == size, r.header == Some(header)
+    {
         PacketMetadata {
             size: size,
             header: Some(header),
         }
     }
 
-    fn is_padding(&self) -> bool {
+    fn is_padding(&self) -> (r: bool) 
+    ensures r == (self.header is None),
+    {
         self.header.is_none()
     }
 }
@@ -46,14 +56,44 @@ pub struct PacketBuffer<'a, H: 'a> {
 }
 
 impl<'a, H> PacketBuffer<'a, H> {
+
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.metadata_ring.wf()
+        &&& self.payload_ring.wf()
+    }
+
+    /// The queued metadata entries (packets and padding), oldest first.
+    pub closed spec fn metadata(&self) -> Seq<PacketMetadata<H>> {
+        self.metadata_ring.view()
+    }
+
+    /// The queued payload bytes, oldest first.
+    pub closed spec fn payload(&self) -> Seq<u8> {
+        self.payload_ring.view()
+    }
+
+    /// Maximum number of metadata entries.
+    pub closed spec fn metadata_cap(&self) -> nat {
+        self.metadata_ring.cap()
+    }
+
+    /// Maximum number of payload bytes.
+    pub closed spec fn payload_cap(&self) -> nat {
+        self.payload_ring.cap()
+    }
+
     /// Create a new packet buffer with the provided metadata and payload storage.
     ///
     /// Metadata storage limits the maximum _number_ of packets in the buffer and payload
     /// storage limits the maximum _total size_ of packets.
-    pub fn new<MS, PS>(metadata_storage: MS, payload_storage: PS) -> PacketBuffer<'a, H>
+    pub fn new<MS, PS>(metadata_storage: MS, payload_storage: PS) -> (r: PacketBuffer<'a, H>)
     where
         MS: Into<ManagedSlice<'a, PacketMetadata<H>>>,
         PS: Into<ManagedSlice<'a, u8>>,
+    ensures
+        r.wf(),
+        r.metadata() == Seq::<PacketMetadata<H>>::empty(),
+        r.payload() == Seq::<u8>::empty(),
     {
         PacketBuffer {
             metadata_ring: RingBuffer::new(metadata_storage),
@@ -62,12 +102,18 @@ impl<'a, H> PacketBuffer<'a, H> {
     }
 
     /// Query whether the buffer is empty.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> (r: bool) 
+    requires self.wf(),
+    ensures r == (self.metadata().len() == 0)
+    {
         self.metadata_ring.is_empty()
     }
 
     /// Query whether the buffer is full.
-    pub fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> (r: bool) 
+    requires self.wf(),
+    ensures r == (self.metadata().len() == self.metadata_cap())
+    {
         self.metadata_ring.is_full()
     }
 
@@ -77,6 +123,11 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// Enqueue a single packet with the given header into the buffer, and
     /// return a reference to its payload, or return `Err(Full)`
     /// if the buffer is full.
+    /// 
+    /// verus: 
+    /// 1. verify that if payload_ring.cap or metadata_ring.is_full < size ==> Err(full)
+    /// 2. if payload_ring 
+    #[verifier::external_body]
     pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
         if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
             return Err(Full);
@@ -119,6 +170,7 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Call `f` with a packet from the buffer large enough to fit `max_size` bytes. The packet
     /// is shrunk to the size returned from `f` and enqueued into the buffer.
+    #[verifier::external_body]
     pub fn enqueue_with_infallible<'b, F>(
         &'b mut self,
         max_size: usize,
@@ -166,6 +218,7 @@ impl<'a, H> PacketBuffer<'a, H> {
         Ok(size)
     }
 
+    #[verifier::external_body]
     fn dequeue_padding(&mut self) {
         let _ = self.metadata_ring.dequeue_one_with(|metadata| {
             if metadata.is_padding() {
@@ -180,6 +233,7 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Call `f` with a single packet from the buffer, and dequeue the packet if `f`
     /// returns successfully, or return `Err(EmptyError)` if the buffer is empty.
+    #[verifier::external_body]
     pub fn dequeue_with<'c, R, E, F>(&'c mut self, f: F) -> Result<Result<R, E>, Empty>
     where
         F: FnOnce(&mut H, &'c mut [u8]) -> Result<R, E>,
@@ -205,6 +259,7 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Dequeue a single packet from the buffer, and return a reference to its payload
     /// as well as its header, or return `Err(Error::Exhausted)` if the buffer is empty.
+    #[verifier::external_body]
     pub fn dequeue(&mut self) -> Result<(H, &mut [u8]), Empty> {
         self.dequeue_padding();
 
@@ -219,6 +274,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// its payload as well as its header, or return `Err(Error:Exhausted)` if the buffer is empty.
     ///
     /// This function otherwise behaves identically to [dequeue](#method.dequeue).
+    #[verifier::external_body]
     pub fn peek(&mut self) -> Result<(&H, &[u8]), Empty> {
         self.dequeue_padding();
 
@@ -233,28 +289,46 @@ impl<'a, H> PacketBuffer<'a, H> {
     }
 
     /// Return the maximum number packets that can be stored.
-    pub fn packet_capacity(&self) -> usize {
+    pub fn packet_capacity(&self) -> (r: usize) 
+    requires self.wf(),
+    ensures r == self.metadata_cap()
+    {
         self.metadata_ring.capacity()
     }
 
     /// Return the maximum number of bytes in the payload ring buffer.
-    pub fn payload_capacity(&self) -> usize {
+    pub fn payload_capacity(&self) -> (r: usize) 
+    requires self.wf(),
+    ensures r == self.payload_cap()
+    {
         self.payload_ring.capacity()
     }
 
     /// Return the current number of bytes in the payload ring buffer.
-    pub fn payload_bytes_count(&self) -> usize {
+    pub fn payload_bytes_count(&self) -> (r: usize)
+    requires self.wf(),
+    ensures r == self.payload().len()
+    {
         self.payload_ring.len()
     }
 
     /// Reset the packet buffer and clear any staged.
     #[allow(unused)]
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) 
+    requires self.wf(),
+    ensures 
+        final(self).wf(),
+        final(self).payload().len() == 0,
+        final(self).metadata().len() == 0,
+        final(self).metadata_cap() == old(self).metadata_cap(),
+        final(self).payload_cap() == old(self).payload_cap()
+    {
         self.payload_ring.clear();
         self.metadata_ring.clear();
     }
 }
 
+}
 #[cfg(test)]
 mod test {
     use super::*;
