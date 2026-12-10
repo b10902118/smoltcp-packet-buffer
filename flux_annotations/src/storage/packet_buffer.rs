@@ -414,6 +414,17 @@ mod enqueue_len_checks {
         let _ = buf.enqueue(8, ()).unwrap();
         (buf.metadata_ring.len(), buf.payload_bytes_count())
     }
+
+    // smoltcp issue #713: empty payload ring with read_at near the end used to
+    // return Full, because contiguous_window looked tiny. One metadata slot, so
+    // padding would take it and the packet enqueue would fail. After clear(),
+    // enqueue(15) must succeed.
+    #[flux_rs::spec(fn(PacketBuffer<()>{v: v.pcap == 16 && v.pread == 15 && v.plen == 0 && v.mlen == 0 && v.mcap == 1})
+        -> (usize[1], usize[15]))]
+    fn empty_high_read_at_enqueues(mut buf: PacketBuffer<()>) -> (usize, usize) {
+        let _ = buf.enqueue(15, ()).unwrap();
+        (buf.metadata_ring.len(), buf.payload_bytes_count())
+    }
 }
 
 #[cfg(test)]
