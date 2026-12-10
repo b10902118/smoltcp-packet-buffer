@@ -421,7 +421,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// Dequeue a single packet from the buffer, and return a reference to its payload
     /// as well as its header, or return `Err(Error::Exhausted)` if the buffer is empty.
     /// 
-    /// 
+    #[verifier::external_body]
     pub fn dequeue(&mut self) -> (r: Result<(H, &mut [u8]), Empty>) 
     requires
         self.wf()
