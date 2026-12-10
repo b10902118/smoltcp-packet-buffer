@@ -146,6 +146,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             self.ring().len() == self.cap(),
             self.view() == self.ring().take(self.view().len() as int),
             self.contig_free() <= self.cap() - self.view().len(),
+            self.cap() <= isize::MAX,
+            // what `enqueue_many_with` offers, in terms clients can see
+            self.view().len() > 0 ==> self.enqueue_window() == self.contig_free(),
+            self.view().len() == 0 ==> self.enqueue_window() == self.cap(),
+            self.enqueue_window() <= self.cap() - self.view().len(),
     {
         assert(self.view() =~= self.ring().take(self.view().len() as int));
     }
@@ -193,6 +198,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             final(self).wf(),
             final(self).cap() == old(self).cap(),
             final(self).view() == Seq::<T>::empty(),
+            // `read_at` is reset, so the whole storage is one contiguous run
+            final(self).contig_free() == final(self).cap(),
     {
         self.read_at = 0;
         self.length = 0;
@@ -645,6 +652,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             r.0 <= old(self).enqueue_window(),
             old(self).enqueue_window() <= old(self).cap() - old(self).view().len(),
             final(self).view().len() == old(self).view().len() + r.0,
+            // if `f` used the whole window, the next window is all the
+            // remaining free space (the write position wrapped to slot 0, or
+            // the buffer is full)
+            r.0 == old(self).enqueue_window() ==>
+                final(self).enqueue_window() == final(self).cap() - final(self).view().len(),
             // already-queued elements are untouched
             final(self).view().take(old(self).view().len() as int) == old(self).view(),
             // link to the closure: `f` got a slice of `enqueue_window()` slots,
@@ -727,6 +739,10 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             },
             r@.len() <= old(self).cap() - old(self).view().len(),
             final(self).view() == old(self).view() + (*final(r))@,
+            // if the whole window was taken, the next window is all the
+            // remaining free space
+            r@.len() == old(self).enqueue_window() ==>
+                final(self).enqueue_window() == final(self).cap() - final(self).view().len(),
     {
         let ghost old_self = *self;
         let ghost fin = *final(self);

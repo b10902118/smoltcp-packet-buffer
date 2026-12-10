@@ -16,6 +16,16 @@ pub struct PacketMetadata<H> {
 }
 
 impl<H> PacketMetadata<H> {
+    /// Spec-level padding entry (what `padding(size)` returns).
+    pub closed spec fn spec_padding(size: usize) -> Self {
+        PacketMetadata { size: size, header: None }
+    }
+
+    /// Spec-level packet entry (what `packet(size, header)` returns).
+    pub closed spec fn spec_packet(size: usize, header: H) -> Self {
+        PacketMetadata { size: size, header: Some(header) }
+    }
+
     /// Empty packet description.
     #[verifier::external_body]
     pub const EMPTY: PacketMetadata<H> = PacketMetadata {
@@ -57,6 +67,7 @@ pub struct PacketBuffer<'a, H: 'a> {
 
 impl<'a, H> PacketBuffer<'a, H> {
 
+    //TODO: metadata ring always reflects payload ring
     pub closed spec fn wf(&self) -> bool {
         &&& self.metadata_ring.wf()
         &&& self.payload_ring.wf()
@@ -81,6 +92,22 @@ impl<'a, H> PacketBuffer<'a, H> {
     pub closed spec fn payload_cap(&self) -> nat {
         self.payload_ring.cap()
     }
+
+    pub closed spec fn p_contig_free(&self) -> nat {
+        self.payload_ring.contig_free()
+    }
+
+    pub closed spec fn m_contig_free(&self) -> nat {
+        self.metadata_ring.contig_free()
+    }
+
+    /// Largest packet `enqueue` can place without padding: the payload ring's
+    /// contiguous free space, counting the reset `enqueue` does when the
+    /// payload ring is empty.
+    pub closed spec fn p_enqueue_window(&self) -> nat {
+        self.payload_ring.enqueue_window()
+    }
+
 
     /// Create a new packet buffer with the provided metadata and payload storage.
     ///
@@ -127,8 +154,95 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// verus: 
     /// 1. verify that if payload_ring.cap or metadata_ring.is_full < size ==> Err(full)
     /// 2. if payload_ring 
-    #[verifier::external_body]
-    pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
+    pub fn enqueue(&mut self, size: usize, header: H) -> (r: Result<&mut [u8], Full>) 
+    requires
+        old(self).wf()
+    ensures
+        //when theres no space:
+        old(self).payload_cap() < size ==> {
+            &&& r is Err
+            &&& final(self).payload() == old(self).payload()
+            &&& final(self).metadata() == old(self).metadata()
+            &&& final(self).payload_cap() == old(self).payload_cap()
+            &&& final(self).metadata_cap() == old(self).metadata_cap()
+        },
+        (old(self).metadata().len() == old(self).metadata_cap()) ==> {
+            &&& r is Err
+            &&& final(self).payload() == old(self).payload()
+            &&& final(self).metadata() == old(self).metadata()
+            &&& final(self).payload_cap() == old(self).payload_cap()
+            &&& final(self).metadata_cap() == old(self).metadata_cap()
+        },
+        //if payload is empty, it gets cleared
+        //TODO: cross ring invariant: if payload is empty that means metadata is empty
+        //if payload total free is less than size:
+        {
+            let w = old(self).payload_cap() - old(self).payload().len();
+            let c = old(self).p_contig_free();
+            // not enough free space at all
+            &&& w < size ==> {
+                &&& r is Err
+                &&& final(self).payload() == old(self).payload()
+                &&& final(self).metadata() == old(self).metadata()
+                &&& final(self).payload_cap() == old(self).payload_cap()
+                &&& final(self).metadata_cap() == old(self).metadata_cap()
+            }
+            // enough space in total, but not contiguously, even after padding
+            &&& (old(self).payload().len() > 0 && w >= size && c < size && w - c < size) ==> {
+                &&& r is Err
+                &&& final(self).payload() == old(self).payload()
+                &&& final(self).metadata() == old(self).metadata()
+                &&& final(self).payload_cap() == old(self).payload_cap()
+                &&& final(self).metadata_cap() == old(self).metadata_cap()
+            }
+        },
+        // ----- success paths -----
+        final(self).wf(),
+        final(self).payload_cap() == old(self).payload_cap(),
+        final(self).metadata_cap() == old(self).metadata_cap(),
+        {
+            let w = old(self).payload_cap() - old(self).payload().len();
+            // largest packet that fits without padding
+            let c = old(self).p_enqueue_window();
+            let fits = old(self).payload_cap() >= size
+                && old(self).metadata().len() < old(self).metadata_cap()
+                && w >= size;
+            // fits contiguously: one packet entry, `size` new payload bytes
+            &&& (fits && c >= size) ==> {
+                &&& r is Ok
+                &&& (*(r->Ok_0))@.len() == size
+                &&& final(self).metadata()
+                    == old(self).metadata().push(PacketMetadata::spec_packet(size, header))
+                &&& final(self).payload() == old(self).payload() + (*final(r->Ok_0))@
+            }
+            // needs padding (`c` junk bytes to the end of storage), and there
+            // is room for both metadata entries
+            &&& (fits && c < size && w - c >= size
+                && old(self).metadata().len() + 2 <= old(self).metadata_cap()) ==> {
+                &&& r is Ok
+                &&& (*(r->Ok_0))@.len() == size
+                &&& final(self).metadata() == old(self).metadata()
+                    .push(PacketMetadata::spec_padding(c as usize))
+                    .push(PacketMetadata::spec_packet(size, header))
+                &&& exists|pad: Seq<u8>| #![auto]
+                    pad.len() == c
+                    && final(self).payload() == old(self).payload() + pad + (*final(r->Ok_0))@
+            }
+            // needs padding, but only one metadata slot is free: the padding
+            // entry and bytes are added, then the packet's `enqueue_one()?`
+            // fails, so `Err(Full)` with the padding left in place
+            &&& (fits && c < size && w - c >= size
+                && old(self).metadata().len() + 1 == old(self).metadata_cap()) ==> {
+                &&& r is Err
+                &&& final(self).metadata()
+                    == old(self).metadata().push(PacketMetadata::spec_padding(c as usize))
+                &&& exists|pad: Seq<u8>| #![auto]
+                    pad.len() == c && final(self).payload() == old(self).payload() + pad
+            }
+        },
+    {
+        let ghost old_self = *self;
+
         if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
             return Err(Full);
         }
@@ -141,6 +255,14 @@ impl<'a, H> PacketBuffer<'a, H> {
 
         let window = self.payload_ring.window();
         let contig_window = self.payload_ring.contiguous_window();
+        proof {
+            // `contig_window` is the old `enqueue_window()`: after a reset it's
+            // the whole capacity, otherwise it's the old `contig_free()`.
+            old_self.payload_ring.lemma_wf();
+            self.payload_ring.lemma_wf();
+            assert(self.payload_ring.view() == old_self.payload_ring.view());
+            assert(contig_window == old_self.p_enqueue_window());
+        }
 
         if window < size {
             return Err(Full);
@@ -158,6 +280,14 @@ impl<'a, H> PacketBuffer<'a, H> {
                 // note(discard): function does not write to the result
                 // enqueued padding buffer location
                 let _buf_enqueued = self.payload_ring.enqueue_many(contig_window);
+                proof {
+                    // The padding took the whole contiguous window, so the
+                    // next window is all the remaining free space.
+                    self.payload_ring.lemma_wf();
+                    let pad = (*final(_buf_enqueued))@;
+                    assert(pad.len() == contig_window);
+                    assert(self.payload_ring.view() == old_self.payload_ring.view() + pad);
+                }
             }
         }
 
@@ -176,13 +306,26 @@ impl<'a, H> PacketBuffer<'a, H> {
         max_size: usize,
         header: H,
         f: F,
-    ) -> Result<usize, Full>
+    ) -> (r: Result<usize, Full>)
     where
         F: FnOnce(&'b mut [u8]) -> usize,
+    // requires
+    //     old(self).wf()
+    // ensures
+    //     //when theres no space, all possible failure paths:
+    //     old(self).payload_cap() < max_size ==> {
+    //         &&& r is Err
+    //         &&& final(self).payload() == old(self).payload()
+    //         &&& final(self).metadata() == old(self).metadata()
+    //         &&& final(self).payload_cap() == old(self).payload_cap()
+    //         &&& final(self).metadata_cap() == old(self).metadata_cap()
+    //     },
     {
         if self.payload_ring.capacity() < max_size || self.metadata_ring.is_full() {
             return Err(Full);
         }
+
+        //why don't they clear here???
 
         let window = self.payload_ring.window();
         let contig_window = self.payload_ring.contiguous_window();
@@ -218,21 +361,39 @@ impl<'a, H> PacketBuffer<'a, H> {
         Ok(size)
     }
 
-    #[verifier::external_body]
-    fn dequeue_padding(&mut self) {
-        let _ = self.metadata_ring.dequeue_one_with(|metadata| {
-            if metadata.is_padding() {
-                // note(discard): function does not use value of dequeued padding bytes
-                let _buf_dequeued = self.payload_ring.dequeue_many(metadata.size);
-                Ok(()) // dequeue metadata
-            } else {
-                Err(()) // don't dequeue metadata
-            }
-        });
+    /// Verifies: both rings stay well-formed.
+    /// (Port note: upstream passes a closure to `metadata_ring.dequeue_one_with`
+    /// that calls `self.payload_ring.dequeue_many`, i.e. it captures `self`
+    /// mutably, which Verus doesn't support. This does the same thing step by
+    /// step: look at the head entry, and if it's padding, pop it and its payload
+    /// bytes. If the buffer is empty or the head is a real packet, nothing
+    /// changes, as upstream.)
+    /// TODO: verify that the amount that is dequeued from payload_ring is the size of the metadata packet that got dequeued
+    /// ensure that no 2 paddings are never queued in a row in metadata
+    fn dequeue_padding(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+
+    {
+        proof {
+            // exposes `cap() <= isize::MAX`, needed for `get_allocated(0, 1)`
+            self.metadata_ring.lemma_wf();
+        }
+        let head = self.metadata_ring.get_allocated(0, 1);
+        if head.len() > 0 && head[0].is_padding() {
+            let size = head[0].size;
+            let _ = self.metadata_ring.dequeue_one();
+            // note(discard): function does not use value of dequeued padding bytes
+            let _buf_dequeued = self.payload_ring.dequeue_many(size);
+        }
     }
 
     /// Call `f` with a single packet from the buffer, and dequeue the packet if `f`
     /// returns successfully, or return `Err(EmptyError)` if the buffer is empty.
+    /// 
+    /// Needs re-write
     #[verifier::external_body]
     pub fn dequeue_with<'c, R, E, F>(&'c mut self, f: F) -> Result<Result<R, E>, Empty>
     where
@@ -241,7 +402,7 @@ impl<'a, H> PacketBuffer<'a, H> {
         self.dequeue_padding();
 
         self.metadata_ring.dequeue_one_with(|metadata| {
-            self.payload_ring
+            self.payload_ring //capture here needs re-write
                 .dequeue_many_with(|payload_buf| {
                     debug_assert!(payload_buf.len() >= metadata.size);
 
@@ -259,15 +420,24 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Dequeue a single packet from the buffer, and return a reference to its payload
     /// as well as its header, or return `Err(Error::Exhausted)` if the buffer is empty.
-    #[verifier::external_body]
-    pub fn dequeue(&mut self) -> Result<(H, &mut [u8]), Empty> {
-        self.dequeue_padding();
+    /// 
+    /// 
+    pub fn dequeue(&mut self) -> (r: Result<(H, &mut [u8]), Empty>) 
+    requires
+        self.wf()
+    ensures
+        // old(self).metadata().len() == 0 ==> {
+        //     &&& r is Err
+        // }
+    {
+        self.dequeue_padding(); // remove any padding at head
 
-        let meta = self.metadata_ring.dequeue_one()?;
+        let meta = self.metadata_ring.dequeue_one()?; //dequeue and return the next meta data packet, if metadata_ring is empty should return err(empty)
 
-        let payload_buf = self.payload_ring.dequeue_many(meta.size);
-        debug_assert!(payload_buf.len() == meta.size);
-        Ok((meta.header.take().unwrap(), payload_buf))
+        let payload_buf = self.payload_ring.dequeue_many(meta.size); //what happens when meta is Err(empty)?
+        //if meta is not Err(empty), dequeue the respective amt of bytes from payload_ring
+        debug_assert!(payload_buf.len() == meta.size);//need to prove that the buffer length returned is the same we asked for
+        Ok((meta.header.take().unwrap(), payload_buf))//
     }
 
     /// Peek at a single packet from the buffer without removing it, and return a reference to
